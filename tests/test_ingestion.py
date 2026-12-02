@@ -414,6 +414,74 @@ def test_bq_eval_hourly_export_and_schema_v1_1_round_trip() -> None:
     assert len(export_v11["app_risk_governance"]) == 1  # type: ignore[arg-type]
     assert len(export_v11["lob_model_lifecycle"]) == 1  # type: ignore[arg-type]
 
+    export_v12 = parse_bq_eval_capacity_export(
+        json.dumps(
+            {
+                "schema_version": "1.2",
+                "corpus_id": "bigquery:hub-prod.agent_eval",
+                "model": "gemini-3.8-flash",
+                "hours": ["2026-11-25T10:00:00Z"],
+                "three_pool_chargeback": {
+                    "reconciliation_drift_usd": 0.0,
+                    "rows": [
+                        {
+                            "source_region": "us-central1",
+                            "apphub_application_id": "shared-app",
+                            "cost_center": "CC-US",
+                        },
+                        {
+                            "source_region": "europe-west1",
+                            "apphub_application_id": "shared-app",
+                            "cost_center": "CC-EU",
+                        },
+                    ],
+                },
+                "residual_schedule_requests": {
+                    "us-central1": {
+                        "source_region": "us-central1",
+                        "model": "gemini-3.8-flash",
+                        "provisioned_gsus": 4,
+                        "safety_headroom_ratio": 0.85,
+                        "revenue_tpm_by_hour": [1000.0],
+                    },
+                    "europe-west1": {
+                        "source_region": "europe-west1",
+                        "model": "gemini-3.8-flash",
+                        "provisioned_gsus": 4,
+                        "safety_headroom_ratio": 0.85,
+                        "revenue_tpm_by_hour": [2500.0],
+                    },
+                },
+                "burst_metrics_1m": [],
+                "app_risk_governance": [],
+                "lob_model_lifecycle": [],
+            }
+        )
+    )
+    assert export_v12["schema_version"] == "1.2"
+    assert export_v12["residual_schedule_request"] is None
+    v12_reqs = export_v12["residual_schedule_requests"]
+    assert isinstance(v12_reqs, dict)
+    assert set(v12_reqs) == {"us-central1", "europe-west1"}
+
+    with pytest.raises(ValueError, match="must match its map key"):
+        parse_bq_eval_capacity_export(
+            {
+                "schema_version": "1.2",
+                "three_pool_chargeback": {"rows": []},
+                "residual_schedule_requests": {"us-central1": {"source_region": "europe-west1"}},
+            }
+        )
+
+    with pytest.raises(ValueError, match="missing non-empty 'source_region'"):
+        parse_bq_eval_capacity_export(
+            {
+                "schema_version": "1.2",
+                "three_pool_chargeback": {"rows": [{"apphub_application_id": "shared-app"}]},
+                "residual_schedule_requests": {"us-central1": {"source_region": "us-central1"}},
+            }
+        )
+
     with pytest.raises(ValueError, match="Unsupported bq-eval capacity-export schema_version"):
         parse_bq_eval_capacity_export(
             {

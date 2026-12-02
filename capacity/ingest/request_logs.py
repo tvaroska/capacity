@@ -596,19 +596,60 @@ def parse_jsonl_or_json_logs(
 
 
 def parse_bq_eval_capacity_export(payload: str | Mapping[str, object]) -> dict[str, object]:
-    """Validate and normalize a versioned `bq-eval capacity-export` payload (`v1.0` | `v1.1`)."""
+    """Validate and normalize a versioned `bq-eval capacity-export` payload (`1.0`-`1.2`)."""
     raw_obj = json.loads(payload) if isinstance(payload, str) else payload
     if not isinstance(raw_obj, Mapping):
         raise ValueError("Expected JSON object from bq-eval capacity-export.")
     version = str(raw_obj.get("schema_version", "1.0")).strip()
-    if version not in {"1.0", "1.1"}:
+    if version not in {"1.0", "1.1", "1.2"}:
         raise ValueError(f"Unsupported bq-eval capacity-export schema_version {version!r}")
     tp_cb = raw_obj.get("three_pool_chargeback")
-    res_sched = raw_obj.get("residual_schedule_request")
     if not isinstance(tp_cb, Mapping):
         raise ValueError("bq-eval capacity-export missing object field 'three_pool_chargeback'")
-    if not isinstance(res_sched, Mapping):
-        raise ValueError("bq-eval capacity-export missing object field 'residual_schedule_request'")
+
+    residual_requests: dict[str, dict[str, object]] = {}
+    single_schedule: dict[str, object] | None = None
+    if version == "1.2":
+        raw_rows = tp_cb.get("rows", [])
+        if not isinstance(raw_rows, list):
+            raise ValueError("bq-eval v1.2 three_pool_chargeback.rows must be a list")
+        for idx, row in enumerate(raw_rows):
+            if not isinstance(row, Mapping) or not str(row.get("source_region", "")).strip():
+                raise ValueError(
+                    f"bq-eval v1.2 three_pool_chargeback.rows[{idx}] "
+                    "missing non-empty 'source_region'"
+                )
+        raw_reqs = raw_obj.get("residual_schedule_requests")
+        if not isinstance(raw_reqs, Mapping) or not raw_reqs:
+            raise ValueError(
+                "bq-eval v1.2 capacity-export missing non-empty 'residual_schedule_requests' object"
+            )
+        for region_key, entry in raw_reqs.items():
+            if not isinstance(region_key, str) or not region_key.strip():
+                raise ValueError("residual_schedule_requests keys must be non-empty region names")
+            if not isinstance(entry, Mapping):
+                raise ValueError(
+                    f"residual_schedule_requests[{region_key!r}] must be a JSON object"
+                )
+            entry_region = str(entry.get("source_region", "")).strip()
+            if entry_region != region_key:
+                raise ValueError(
+                    f"residual_schedule_requests[{region_key!r}].source_region ({entry_region!r}) "
+                    "must match its map key"
+                )
+            residual_requests[region_key] = dict(entry)
+        if len(residual_requests) == 1:
+            single_schedule = next(iter(residual_requests.values()))
+    else:
+        res_sched = raw_obj.get("residual_schedule_request")
+        if not isinstance(res_sched, Mapping):
+            raise ValueError(
+                "bq-eval capacity-export missing object field 'residual_schedule_request'"
+            )
+        single_schedule = dict(res_sched)
+        reg = str(single_schedule.get("source_region", "local")).strip() or "local"
+        residual_requests[reg] = single_schedule
+
     raw_hours = raw_obj.get("hours")
     hours = list(raw_hours) if isinstance(raw_hours, list) else []
 
@@ -624,7 +665,8 @@ def parse_bq_eval_capacity_export(payload: str | Mapping[str, object]) -> dict[s
         "model": str(raw_obj.get("model", "")),
         "hours": hours,
         "three_pool_chargeback": dict(tp_cb),
-        "residual_schedule_request": dict(res_sched),
+        "residual_schedule_request": single_schedule,
+        "residual_schedule_requests": residual_requests,
         "burst_metrics_1m": _list_of_maps("burst_metrics_1m"),
         "app_risk_governance": _list_of_maps("app_risk_governance"),
         "lob_model_lifecycle": _list_of_maps("lob_model_lifecycle"),
