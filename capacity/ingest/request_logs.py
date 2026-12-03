@@ -8,9 +8,10 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 from capacity.contract.common import MAX_HOURLY_POINTS, MAX_SERIES_CELLS, MAX_SERIES_POINTS
-from capacity.contract.requests import VllmParseRequest
+from capacity.contract.requests import ResidualScheduleRequest, VllmParseRequest
 from capacity.contract.results import VllmTelemetrySnapshot
 from capacity.engine.burst import compute_weighted_burndown_tokens
 from capacity.engine.catalog import (
@@ -595,50 +596,102 @@ def parse_jsonl_or_json_logs(
     )
 
 
+_BQ_EVAL_EXPORT_VERSIONS = frozenset({"1.0", "1.1", "1.2", "1.3"})
+_BQ_EVAL_REGIONAL_VERSIONS = frozenset({"1.2", "1.3"})
+_BQ_EVAL_NO_REQUEST_REASONS = frozenset({"OTHER_MODEL", "NO_PROVISIONED_UNITS"})
+
+
+def _bq_eval_regions_without_request(
+    raw_obj: Mapping[str, object], residual_requests: Mapping[str, object]
+) -> list[dict[str, object]]:
+    raw = raw_obj.get("regions_without_schedule_request", [])
+    if not isinstance(raw, list):
+        raise ValueError("bq-eval 'regions_without_schedule_request' must be a list")
+    markers: list[dict[str, object]] = []
+    for idx, item in enumerate(raw):
+        region = str(item.get("source_region", "")).strip() if isinstance(item, Mapping) else ""
+        if not region or item.get("reason") not in _BQ_EVAL_NO_REQUEST_REASONS:
+            raise ValueError(
+                f"regions_without_schedule_request[{idx}] needs a 'source_region' and a "
+                f"'reason' of {sorted(_BQ_EVAL_NO_REQUEST_REASONS)}"
+            )
+        if region in residual_requests or any(m["source_region"] == region for m in markers):
+            raise ValueError(f"region {region!r} has more than one schedule request or marker")
+        markers.append(dict(item))
+    return markers
+
+
+def _bq_eval_regional_requests(
+    raw_obj: Mapping[str, object], tp_cb: Mapping[str, object], version: str
+) -> tuple[dict[str, dict[str, object]], list[dict[str, object]]]:
+    raw_rows = tp_cb.get("rows", [])
+    if not isinstance(raw_rows, list):
+        raise ValueError(f"bq-eval v{version} three_pool_chargeback.rows must be a list")
+    charged_regions: set[str] = set()
+    for idx, row in enumerate(raw_rows):
+        if not isinstance(row, Mapping) or not str(row.get("source_region", "")).strip():
+            raise ValueError(
+                f"bq-eval v{version} three_pool_chargeback.rows[{idx}] "
+                "missing non-empty 'source_region'"
+            )
+        charged_regions.add(str(row["source_region"]).strip())
+    raw_reqs = raw_obj.get("residual_schedule_requests")
+    if not isinstance(raw_reqs, Mapping):
+        raise ValueError(
+            f"bq-eval v{version} capacity-export missing 'residual_schedule_requests' object"
+        )
+    residual_requests: dict[str, dict[str, object]] = {}
+    for region_key, entry in raw_reqs.items():
+        if not isinstance(region_key, str) or not region_key.strip():
+            raise ValueError("residual_schedule_requests keys must be non-empty region names")
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"residual_schedule_requests[{region_key!r}] must be a JSON object")
+        entry_region = str(entry.get("source_region", "")).strip()
+        if entry_region != region_key:
+            raise ValueError(
+                f"residual_schedule_requests[{region_key!r}].source_region ({entry_region!r}) "
+                "must match its map key"
+            )
+        residual_requests[region_key] = dict(entry)
+    markers: list[dict[str, object]] = []
+    if version == "1.3":
+        # From v1.3 each request sizes its region's slice of the units, and a region with
+        # demand but no request must say why.
+        markers = _bq_eval_regions_without_request(raw_obj, residual_requests)
+        uncovered = sorted(
+            charged_regions - set(residual_requests) - {str(m["source_region"]) for m in markers}
+        )
+        if uncovered:
+            raise ValueError(
+                f"bq-eval v1.3 regions {uncovered} have chargeback rows but neither a "
+                "schedule request nor a marker"
+            )
+    if not residual_requests and not markers:
+        raise ValueError(
+            f"bq-eval v{version} capacity-export missing non-empty "
+            "'residual_schedule_requests' object"
+        )
+    return residual_requests, markers
+
+
 def parse_bq_eval_capacity_export(payload: str | Mapping[str, object]) -> dict[str, object]:
-    """Validate and normalize a versioned `bq-eval capacity-export` payload (`1.0`-`1.2`)."""
+    """Validate and normalize a versioned `bq-eval capacity-export` payload (`1.0`-`1.3`)."""
     raw_obj = json.loads(payload) if isinstance(payload, str) else payload
     if not isinstance(raw_obj, Mapping):
         raise ValueError("Expected JSON object from bq-eval capacity-export.")
     version = str(raw_obj.get("schema_version", "1.0")).strip()
-    if version not in {"1.0", "1.1", "1.2"}:
+    if version not in _BQ_EVAL_EXPORT_VERSIONS:
         raise ValueError(f"Unsupported bq-eval capacity-export schema_version {version!r}")
     tp_cb = raw_obj.get("three_pool_chargeback")
     if not isinstance(tp_cb, Mapping):
         raise ValueError("bq-eval capacity-export missing object field 'three_pool_chargeback'")
 
     residual_requests: dict[str, dict[str, object]] = {}
+    markers: list[dict[str, object]] = []
     single_schedule: dict[str, object] | None = None
-    if version == "1.2":
-        raw_rows = tp_cb.get("rows", [])
-        if not isinstance(raw_rows, list):
-            raise ValueError("bq-eval v1.2 three_pool_chargeback.rows must be a list")
-        for idx, row in enumerate(raw_rows):
-            if not isinstance(row, Mapping) or not str(row.get("source_region", "")).strip():
-                raise ValueError(
-                    f"bq-eval v1.2 three_pool_chargeback.rows[{idx}] "
-                    "missing non-empty 'source_region'"
-                )
-        raw_reqs = raw_obj.get("residual_schedule_requests")
-        if not isinstance(raw_reqs, Mapping) or not raw_reqs:
-            raise ValueError(
-                "bq-eval v1.2 capacity-export missing non-empty 'residual_schedule_requests' object"
-            )
-        for region_key, entry in raw_reqs.items():
-            if not isinstance(region_key, str) or not region_key.strip():
-                raise ValueError("residual_schedule_requests keys must be non-empty region names")
-            if not isinstance(entry, Mapping):
-                raise ValueError(
-                    f"residual_schedule_requests[{region_key!r}] must be a JSON object"
-                )
-            entry_region = str(entry.get("source_region", "")).strip()
-            if entry_region != region_key:
-                raise ValueError(
-                    f"residual_schedule_requests[{region_key!r}].source_region ({entry_region!r}) "
-                    "must match its map key"
-                )
-            residual_requests[region_key] = dict(entry)
-        if len(residual_requests) == 1:
+    if version in _BQ_EVAL_REGIONAL_VERSIONS:
+        residual_requests, markers = _bq_eval_regional_requests(raw_obj, tp_cb, version)
+        if len(residual_requests) == 1 and not markers:
             single_schedule = next(iter(residual_requests.values()))
     else:
         res_sched = raw_obj.get("residual_schedule_request")
@@ -667,7 +720,38 @@ def parse_bq_eval_capacity_export(payload: str | Mapping[str, object]) -> dict[s
         "three_pool_chargeback": dict(tp_cb),
         "residual_schedule_request": single_schedule,
         "residual_schedule_requests": residual_requests,
+        "regions_without_schedule_request": markers,
         "burst_metrics_1m": _list_of_maps("burst_metrics_1m"),
         "app_risk_governance": _list_of_maps("app_risk_governance"),
         "lob_model_lifecycle": _list_of_maps("lob_model_lifecycle"),
     }
+
+
+def residual_schedule_request_from_bq_eval_export(
+    payload: str | Mapping[str, object], region: str | None = None
+) -> ResidualScheduleRequest:
+    """Return one region's sizing request from a `bq-eval capacity-export` payload.
+
+    With `region=None` the export must hold exactly one request. Raises `ValueError` when the
+    region is ambiguous or unknown, when the export marks it as having no request, or when
+    the entry does not fit `ResidualScheduleRequest`.
+    """
+    export = parse_bq_eval_capacity_export(payload)
+    requests = cast(dict[str, dict[str, object]], export["residual_schedule_requests"])
+    markers = cast(list[dict[str, object]], export["regions_without_schedule_request"])
+    if region is None:
+        if len(requests) != 1:
+            raise ValueError(
+                f"bq-eval export has sizing requests for regions {sorted(requests)}; pick one"
+            )
+        region = next(iter(requests))
+    if region not in requests:
+        reason = next((m["reason"] for m in markers if m["source_region"] == region), None)
+        if reason is not None:
+            raise ValueError(
+                f"bq-eval export has no sizing request for region {region!r}: {reason}"
+            )
+        raise ValueError(
+            f"region {region!r} not found in bq-eval export (found: {', '.join(sorted(requests))})"
+        )
+    return ResidualScheduleRequest.model_validate(requests[region])

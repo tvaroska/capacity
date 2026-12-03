@@ -50,6 +50,8 @@ uv run capacity demo --scenario-file examples/scenarios/multi_tenant_enterprise.
 # 0. Collect Customer Cloud Monitoring Metrics & BigQuery `inference_request` Logs into a Scenario
 uv run capacity collect --project my-gcp-project --check-auth
 uv run capacity collect --logs-file examples/otel_genai_spans.jsonl --orders-file examples/orders_overlay.yaml --gateway-mode central_proxy --out /tmp/scenario.json
+# Optional: take one region's sizing request from a `bq-eval capacity-export` file (export versions 1.0 to 1.3); `--bq-eval-region` names the region when the file holds several
+uv run capacity collect --logs-file examples/otel_genai_spans.jsonl --bq-eval-export capacity_export.json --bq-eval-region us-central1 --out scenario.json
 
 # 1. Bring Your Own Traces (JSON minute TPM, multi-scrape vLLM Prometheus, or OTel gen_ai.* JSONL)
 uv run capacity recommend --trace-file examples/diurnal_8x5_trace.json --days 1 --active-only

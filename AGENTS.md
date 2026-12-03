@@ -25,13 +25,13 @@ Read [`CRITICAL.md`](CRITICAL.md) for hard invariants, [`DECISIONS.md`](DECISION
 Always run the canonical prefix-matchable test runner from the parent workspace (which delegates to [`scripts/gate.sh`](scripts/gate.sh)):
 
 ```bash
-<HOME>/projects/bin/proj-test capacity
+gate test capacity
 ```
 
 Or run the exact same gate script directly inside the repository (mirrored by [`cloudbuild.yaml`](cloudbuild.yaml)):
 
 ```bash
-./scripts/gate.sh
+scripts/gate.sh
 ```
 
 > **Gotchas:** `scripts/gate.sh` runs `uv lock --check --offline --no-config` (pinned to `uv >= 0.12.24` across [`pyproject.toml`](pyproject.toml), [`cloudbuild.yaml`](cloudbuild.yaml), and [`Dockerfile`](Dockerfile) for `uv.lock` `revision = 5`), `ast-grep`, `ruff check`, `ruff format --check`, `mypy`, and `pytest` (including the deterministic Track-A receipt replay) once each. Comment or formatting edits no longer invalidate [`benchmarks/results/l3_receipt.json`](benchmarks/results/l3_receipt.json); when cutting a release after intentional physics/benchmark changes, run `uv run --no-sync python -m benchmarks.run_l3_benchmark --live`, verify with `--offline --check-source-hash`, and refresh the `receipt_sha256` prefix and any changed figures in [`README.md`](README.md). Note that [`tests/test_repo_hygiene.py`](tests/test_repo_hygiene.py) walks the repository directory tree directly (`rglob`), so untracked non-hidden files are scanned automatically before `git add`.

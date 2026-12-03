@@ -14,16 +14,18 @@ from typer.testing import CliRunner
 
 from capacity.cli import app as cli_app
 from capacity.contract.common import SeriesKey
-from capacity.contract.requests import ChargebackRequest, VllmParseRequest
+from capacity.contract.requests import ChargebackRequest, ResidualScheduleRequest, VllmParseRequest
 from capacity.contract.results import VllmTelemetrySnapshot
 from capacity.contract.scenario import ScenarioGsuSizing, ShowcaseScenario
 from capacity.engine.catalog import build_model_catalog
 from capacity.engine.chargeback import compute_focus_chargeback
+from capacity.engine.scheduler import schedule_residual_capacity
 from capacity.engine.sizing import compute_recommendations
 from capacity.engine.stats import minute_list_to_sparse
 from capacity.ingest.request_logs import (
     parse_bq_eval_capacity_export,
     parse_inference_server_telemetry,
+    residual_schedule_request_from_bq_eval_export,
 )
 from capacity.showcase.evaluate import evaluate_showcase_scenario
 from capacity.telemetry import cloud_monitoring
@@ -490,3 +492,147 @@ def test_bq_eval_hourly_export_and_schema_v1_1_round_trip() -> None:
                 "residual_schedule_request": {},
             }
         )
+
+
+def _bq_eval_export_v1_3() -> dict[str, Any]:
+    def _request(region: str, gsus: int, revenue_tpm: list[float]) -> dict[str, Any]:
+        return {
+            "deadline_jobs": [],
+            "evergreen_backfill_tokens": 0.0,
+            "model": "gemini-3.8-flash",
+            "paygo_per_1m_burndown_tokens_usd": 0.5,
+            "provisioned_gsus": gsus,
+            "revenue_tpm_by_hour": revenue_tpm,
+            "safety_headroom_ratio": 0.85,
+            "source_region": region,
+        }
+
+    return {
+        "schema_version": "1.3",
+        "corpus_id": "bigquery:hub-prod.agent_eval",
+        "model": "gemini-3.8-flash",
+        "hours": ["2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z"],
+        "three_pool_chargeback": {
+            "reserved_pt_fixed_cost_usd": 1000.0,
+            "reconciliation_drift_usd": 0.0,
+            "rows": [
+                {"source_region": region, "apphub_application_id": "shared-app"}
+                for region in ("us-central1", "europe-west1", "asia-northeast1")
+            ],
+        },
+        "residual_schedule_requests": {
+            "us-central1": _request("us-central1", 20, [4000.0, 2000.0]),
+            "europe-west1": _request("europe-west1", 60, [10000.0, 15000.0]),
+        },
+        "regions_without_schedule_request": [
+            {
+                "source_region": "asia-northeast1",
+                "reason": "OTHER_MODEL",
+                "provisioned_gsus": 20,
+                "highest_burndown_model": "gemini-4-argon",
+            }
+        ],
+        "burst_metrics_1m": [],
+        "app_risk_governance": [],
+        "lob_model_lifecycle": [],
+    }
+
+
+def test_bq_eval_export_v1_3_entries_fit_the_sizing_model() -> None:
+    payload = _bq_eval_export_v1_3()
+    export = parse_bq_eval_capacity_export(json.dumps(payload))
+    assert export["schema_version"] == "1.3"
+    assert export["residual_schedule_request"] is None
+    requests = export["residual_schedule_requests"]
+    markers = export["regions_without_schedule_request"]
+    assert isinstance(requests, dict)
+    assert isinstance(markers, list)
+
+    sized = {
+        region: ResidualScheduleRequest.model_validate(entry) for region, entry in requests.items()
+    }
+    assert {region: req.source_region for region, req in sized.items()} == {
+        "us-central1": "us-central1",
+        "europe-west1": "europe-west1",
+    }
+    units = sum(req.provisioned_gsus for req in sized.values())
+    assert units + sum(marker["provisioned_gsus"] for marker in markers) == 100
+    assert schedule_residual_capacity(sized["europe-west1"]).provisioned_gsus == 60
+
+    picked = residual_schedule_request_from_bq_eval_export(payload, region="europe-west1")
+    assert picked == sized["europe-west1"]
+    with pytest.raises(ValueError, match="no sizing request for region 'asia-northeast1'"):
+        residual_schedule_request_from_bq_eval_export(payload, region="asia-northeast1")
+    with pytest.raises(ValueError, match="pick one"):
+        residual_schedule_request_from_bq_eval_export(payload)
+    with pytest.raises(ValueError, match="not found in bq-eval export"):
+        residual_schedule_request_from_bq_eval_export(payload, region="southamerica-east1")
+
+    with pytest.raises(ValueError, match="neither a schedule request nor a marker"):
+        parse_bq_eval_capacity_export({**payload, "regions_without_schedule_request": []})
+    with pytest.raises(ValueError, match="more than one schedule request or marker"):
+        parse_bq_eval_capacity_export(
+            {
+                **payload,
+                "regions_without_schedule_request": [
+                    {"source_region": "us-central1", "reason": "NO_PROVISIONED_UNITS"}
+                ],
+            }
+        )
+
+    local_request = {
+        **payload["residual_schedule_requests"]["us-central1"],
+        "source_region": "local",
+    }
+    one_region_v1_2 = {
+        "schema_version": "1.2",
+        "three_pool_chargeback": {"rows": [{"source_region": "local"}]},
+        "residual_schedule_requests": {"local": local_request},
+    }
+    assert residual_schedule_request_from_bq_eval_export(one_region_v1_2).source_region == "local"
+
+
+def test_collect_takes_a_regions_sizing_request_from_a_bq_eval_export(tmp_path: Path) -> None:
+    export_path = tmp_path / "capacity_export.json"
+    export_path.write_text(json.dumps(_bq_eval_export_v1_3()), encoding="utf-8")
+    logs_path = tmp_path / "requests.jsonl"
+    logs_path.write_text(
+        _jsonl(
+            [
+                {
+                    "timestamp": f"2026-11-25T10:{minute:02d}:00Z",
+                    "model": "gemini-3.8-flash",
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 1_000,
+                }
+                for minute in range(3)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    base_args = [
+        "collect",
+        "--logs-file",
+        str(logs_path),
+        "--bq-eval-export",
+        str(export_path),
+        "--format",
+        "json",
+    ]
+
+    res = runner.invoke(cli_app, [*base_args, "--bq-eval-region", "europe-west1"])
+    assert res.exit_code == 0, res.output
+    scenario = ShowcaseScenario.model_validate_json(res.stdout)
+    schedule = scenario.finops.residual_schedule
+    assert schedule is not None
+    assert schedule.source_region == "europe-west1"
+    assert schedule.provisioned_gsus == 60
+    assert schedule.revenue_tpm_by_hour == [10000.0, 15000.0]
+    assert evaluate_showcase_scenario(scenario).residual_schedule.provisioned_gsus == 60
+
+    marked = runner.invoke(cli_app, [*base_args, "--bq-eval-region", "asia-northeast1"])
+    assert marked.exit_code == 1
+    assert "OTHER_MODEL" in marked.output
+    ambiguous = runner.invoke(cli_app, base_args)
+    assert ambiguous.exit_code == 1
+    assert "pick one" in ambiguous.output

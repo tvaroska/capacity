@@ -158,6 +158,12 @@ class ResidualScheduleRequest(StrictModel):
     deadline_jobs: list[DeadlineJobSpec] = Field(max_length=200)
     evergreen_backfill_tokens: FiniteNonNegFloat = 250_000_000.0
     paygo_per_1m_burndown_tokens_usd: FinitePosFloat = 0.50
+    source_region: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Region a per-region request was sized for; a label, not used by the schedule",
+    )
 
     @model_validator(mode="after")
     def _job_ids_are_unique(self) -> Self:

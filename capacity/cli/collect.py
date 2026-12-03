@@ -18,7 +18,10 @@ from capacity.contract.scenario import (
     PlatformBrand,
     ShowcaseScenario,
 )
-from capacity.ingest.request_logs import load_inference_server_file
+from capacity.ingest.request_logs import (
+    load_inference_server_file,
+    residual_schedule_request_from_bq_eval_export,
+)
 from capacity.showcase.evaluate import (
     audit_scenario_public_safety,
     compile_scenario_from_telemetry,
@@ -33,6 +36,8 @@ def _run_collect(
     by_region: bool,
     logs_file: Path | None,
     orders_file: Path | None,
+    bq_eval_export: Path | None,
+    bq_eval_region: str | None,
     project_label: str,
     gateway_mode: GatewayPresentationMode,
     pooling_mode: FinOpsPoolingMode,
@@ -100,6 +105,17 @@ def _run_collect(
         platform_brand=platform_brand,
         self_hosted_enabled=self_hosted,
     )
+    if bq_eval_export is not None:
+        # The export's request carries the region's measured hourly load and its slice of the
+        # units bought, so it replaces the schedule request compiled from the logs.
+        regional_request = residual_schedule_request_from_bq_eval_export(
+            bq_eval_export.read_text(encoding="utf-8"), region=bq_eval_region
+        )
+        scenario = scenario.model_copy(
+            update={
+                "finops": scenario.finops.model_copy(update={"residual_schedule": regional_request})
+            }
+        )
     if strict_public_check:
         issues = audit_scenario_public_safety(scenario)
         if issues:
@@ -140,6 +156,21 @@ def collect(
     orders_file: Annotated[
         Path | None,
         typer.Option("--orders-file", help="Optional YAML/JSON commercial PT order metadata"),
+    ] = None,
+    bq_eval_export: Annotated[
+        Path | None,
+        typer.Option(
+            "--bq-eval-export",
+            help="Optional bq-eval capacity-export JSON; its sizing request becomes the "
+            "scenario's residual schedule request",
+        ),
+    ] = None,
+    bq_eval_region: Annotated[
+        str | None,
+        typer.Option(
+            "--bq-eval-region",
+            help="Region of the bq-eval export to take (needed when it holds several)",
+        ),
     ] = None,
     project_label: Annotated[
         str, typer.Option("--project-label", help="Display label for compiled scenario")
@@ -183,6 +214,8 @@ def collect(
             by_region=by_region,
             logs_file=logs_file,
             orders_file=orders_file,
+            bq_eval_export=bq_eval_export,
+            bq_eval_region=bq_eval_region,
             project_label=project_label,
             gateway_mode=gateway_mode,
             pooling_mode=pooling_mode,
