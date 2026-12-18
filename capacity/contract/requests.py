@@ -11,6 +11,7 @@ from capacity.contract.common import (
     GCP_LOCATION_PATTERN,
     GCP_PROJECT_ID_PATTERN,
     K8S_NAME_PATTERN,
+    MAX_HOURLY_POINTS,
     MAX_SERIES_KEYS,
     MAX_SERIES_POINTS,
     MODEL_ID_PATTERN,
@@ -143,7 +144,7 @@ class DeadlineJobSpec(StrictModel):
     job_id: str
     value_usd: FinitePosFloat
     burndown_tokens: FinitePosFloat
-    deadline_hour: int = Field(ge=1, le=168)
+    deadline_hour: int = Field(ge=1, le=MAX_HOURLY_POINTS)
 
 
 class ResidualScheduleRequest(StrictModel):
@@ -153,7 +154,7 @@ class ResidualScheduleRequest(StrictModel):
     revenue_tpm_by_hour: list[BoundedTpmFloat] = Field(
         default_factory=lambda: list(DEFAULT_OVERNIGHT_REVENUE_TPM_BY_HOUR),
         min_length=1,
-        max_length=168,
+        max_length=MAX_HOURLY_POINTS,
     )
     deadline_jobs: list[DeadlineJobSpec] = Field(max_length=200)
     evergreen_backfill_tokens: FiniteNonNegFloat = 250_000_000.0

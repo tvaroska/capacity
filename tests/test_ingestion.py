@@ -636,3 +636,27 @@ def test_collect_takes_a_regions_sizing_request_from_a_bq_eval_export(tmp_path: 
     ambiguous = runner.invoke(cli_app, base_args)
     assert ambiguous.exit_code == 1
     assert "pick one" in ambiguous.output
+
+
+def test_bq_eval_export_three_week_504h_window_schedules_cleanly() -> None:
+    """A 3-week (504-hour) `bq-eval` export validates and schedules past the former 168h cap."""
+    horizon = 21 * 24  # 504 hours
+    payload = _bq_eval_export_v1_3()
+    payload["hours"] = [f"2026-11-{1 + (h // 24):02d}T{h % 24:02d}:00:00Z" for h in range(horizon)]
+    payload["residual_schedule_requests"]["us-central1"]["revenue_tpm_by_hour"] = [
+        4_000.0 if 8 <= (h % 24) < 18 else 500.0 for h in range(horizon)
+    ]
+    payload["residual_schedule_requests"]["us-central1"]["deadline_jobs"] = [
+        {
+            "job_id": "week3-eval-batch",
+            "value_usd": 450.0,
+            "burndown_tokens": 25_000_000.0,
+            "deadline_hour": horizon,
+        }
+    ]
+    req = residual_schedule_request_from_bq_eval_export(payload, region="us-central1")
+    assert len(req.revenue_tpm_by_hour) == horizon
+    report = schedule_residual_capacity(req)
+    assert report.horizon_hours == horizon
+    assert report.admitted_deadline_tokens == pytest.approx(25_000_000.0)
+    assert report.jobs[0].status == "admitted_edf_pt"
